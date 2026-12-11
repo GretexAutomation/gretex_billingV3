@@ -5531,8 +5531,8 @@ const SubmitInvoice = {
       return;
     }
 
-    if (file.size > 20 * 1024 * 1024) {
-      Toast.error("File too large! Max 20MB");
+    if (file.size > 25 * 1024 * 1024) {
+      Toast.error("File too large! Max 25MB");
       return;
     }
 
@@ -5746,18 +5746,11 @@ const SubmitInvoice = {
 
     try {
       const file = SubmitInvoice.selectedFile;
-      
-      // STEP 1: Convert the selected file to a Base64 encoded string
-      showProcessingScreen("Scanning invoice...", 20);
-      const fileContent = await readFileAsBase64(file);
-      console.log("File successfully encoded to Base64.");
+      const LARGE_FILE_THRESHOLD = 2.5 * 1024 * 1024; // 2.5MB (stays safely under Vercel's 4.5MB JSON limit)
 
-      // STEP 2: Prepare the data payload for the AI processing engine
-      showProcessingScreen("Preparing data payload for AI analysis...", 35);
       const payload = {
         fileName: file.name,
         fileType: file.type,
-        fileContent: fileContent,
         receivedFrom: document.getElementById("receivedFrom").value,
         receivedDate: document.getElementById("receivedDate").value,
         senderName: document.getElementById("senderName").value || "Manual Upload",
@@ -5765,8 +5758,48 @@ const SubmitInvoice = {
         billerEmail: (typeof Auth !== 'undefined' && Auth.getUser()) ? Auth.getUser().email : "unknown@gretex.com"
       };
 
-      // STEP 3: Transmit the payload to Supabase AI Intake Serverless Function (/api/submit-invoice)
+      if (file.size > LARGE_FILE_THRESHOLD) {
+        // STEP 1 (Large File): Get Signed Upload URL & upload raw binary directly to Supabase Storage
+        showProcessingScreen("Preparing secure audit storage...", 15);
+        const urlRes = await fetch("/api/submit-invoice", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "getUploadUrl",
+            fileName: file.name,
+            fileType: file.type
+          })
+        });
+        const urlData = await urlRes.json();
+        if (!urlRes.ok || !urlData.success || !urlData.signedUrl) {
+          throw new Error(urlData.message || "Failed to initialize large file upload.");
+        }
+
+        const sizeMb = (file.size / 1024 / 1024).toFixed(1);
+        showProcessingScreen(`Uploading full ${sizeMb} MB file for audit...`, 28);
+        const putRes = await fetch(urlData.signedUrl, {
+          method: "PUT",
+          headers: { "Content-Type": file.type || "application/pdf" },
+          body: file
+        });
+        if (!putRes.ok) {
+          const putErr = await putRes.text().catch(() => "");
+          throw new Error(`Audit storage upload failed (${putRes.status}): ${putErr.substring(0, 120)}`);
+        }
+
+        payload.storagePath = urlData.storagePath;
+        payload.publicUrl = urlData.publicUrl;
+        console.log("Large file uploaded directly to Supabase Storage:", urlData.storagePath);
+      } else {
+        // STEP 1 (Small File): Convert the selected file to a Base64 encoded string
+        showProcessingScreen("Scanning invoice...", 20);
+        payload.fileContent = await readFileAsBase64(file);
+        console.log("File successfully encoded to Base64.");
+      }
+
+      // STEP 2: Transmit the payload to Supabase AI Intake Serverless Function (/api/submit-invoice)
       // Starts the dynamic holographic AI ticker cycling through the verification stages
+      showProcessingScreen("Preparing data payload for AI analysis...", 35);
       startAIProcessingCycle();
       console.log("Transmitting request to /api/submit-invoice...");
 
