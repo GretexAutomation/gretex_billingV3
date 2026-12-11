@@ -29,6 +29,29 @@ function getSupabase() {
   return supabaseInstance;
 }
 
+const STORAGE_BUCKET = "invoices";
+let bucketEnsured = false;
+
+async function ensureInvoicesBucket(supabase) {
+  if (bucketEnsured) return;
+  try {
+    const { data: buckets } = await supabase.storage.listBuckets();
+    const exists = Array.isArray(buckets) && buckets.some(b => b.name === STORAGE_BUCKET);
+    if (!exists) {
+      const { error } = await supabase.storage.createBucket(STORAGE_BUCKET, {
+        public: true,
+        fileSizeLimit: 30 * 1024 * 1024 // 30MB
+      });
+      if (error && !String(error.message).toLowerCase().includes("already exists")) {
+        console.warn("[Storage] Bucket create warning:", error.message);
+      }
+    }
+    bucketEnsured = true;
+  } catch (err) {
+    console.warn("[Storage] ensureInvoicesBucket warning:", err.message);
+  }
+}
+
 // ─────────────────────────────────────────────
 // 1. Google Drive Upload via Apps Script Webhook
 // ─────────────────────────────────────────────
@@ -267,17 +290,83 @@ function getGeminiApiKeys() {
     .filter(k => k.length > 5);
 }
 
-async function callGeminiWithFailover(parts) {
+async function uploadToGeminiFilesApi(buffer, mimeType, displayName, apiKey) {
+  const uploadUrl = `https://generativelanguage.googleapis.com/upload/v1beta/files?key=${apiKey}`;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 25000);
+
+  const res = await fetch(uploadUrl, {
+    method: "POST",
+    headers: {
+      "X-Goog-Upload-Protocol": "raw",
+      "X-Goog-Upload-Command": "start, upload, finalize",
+      "X-Goog-Upload-Header-Content-Length": String(buffer.length),
+      "X-Goog-Upload-Header-Content-Type": mimeType,
+      "Content-Type": mimeType
+    },
+    body: buffer,
+    signal: controller.signal
+  });
+  clearTimeout(timeoutId);
+
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`Gemini Files API upload HTTP ${res.status}: ${text.substring(0, 180)}`);
+  }
+
+  const json = JSON.parse(text);
+  const fileObj = json.file;
+  if (!fileObj || !fileObj.uri) {
+    throw new Error("Gemini Files API did not return file.uri");
+  }
+
+  // Wait briefly if file is still PROCESSING
+  let state = fileObj.state;
+  let attempts = 0;
+  while (state === "PROCESSING" && attempts < 6) {
+    await new Promise(r => setTimeout(r, 1500));
+    attempts++;
+    const statusRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/${fileObj.name}?key=${apiKey}`);
+    if (statusRes.ok) {
+      const statusJson = await statusRes.json();
+      state = statusJson.state;
+      if (state === "FAILED") throw new Error("Gemini file processing failed");
+    }
+  }
+
+  return fileObj.uri;
+}
+
+async function callGeminiWithFailover({ promptText, fileBuffer, pureBase64, mimeType, fileName }) {
   const apiKeys = getGeminiApiKeys();
   if (apiKeys.length === 0) {
     throw new Error("No GEMINI_API_KEY configured in Environment Variables.");
   }
+
+  const useFilesApi = fileBuffer && fileBuffer.length > 4 * 1024 * 1024;
+  const uploadedUriByKey = new Map();
 
   let lastError = null;
   for (const model of GEMINI_MODELS) {
     for (let i = 0; i < apiKeys.length; i++) {
       const apiKey = apiKeys[i];
       try {
+        let filePart;
+        if (useFilesApi) {
+          let fileUri = uploadedUriByKey.get(apiKey);
+          if (!fileUri) {
+            console.log(`[Gemini Files API] Uploading ${(fileBuffer.length / 1024 / 1024).toFixed(2)}MB with Key #${i + 1}`);
+            fileUri = await uploadToGeminiFilesApi(fileBuffer, mimeType, fileName, apiKey);
+            uploadedUriByKey.set(apiKey, fileUri);
+          }
+          filePart = { fileData: { mimeType, fileUri } };
+        } else {
+          const b64 = pureBase64 || fileBuffer.toString("base64");
+          filePart = { inlineData: { mimeType, data: b64 } };
+        }
+
+        const parts = [{ text: promptText }, filePart];
+
         console.log(`[Gemini] Attempting model ${model} with Key #${i + 1}/${apiKeys.length}`);
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
         
@@ -490,8 +579,42 @@ async function handler(req, res) {
   if (req.method !== "POST") return res.status(405).json({ success: false, message: "Method Not Allowed" });
 
   try {
+    const body = req.body || {};
+    const supabase = getSupabase();
+
+    // ── Action: Generate Signed Upload URL for large files (>2.5MB) ──
+    if (body.action === "getUploadUrl") {
+      const safeName = String(body.fileName || "invoice.pdf")
+        .replace(/[^a-zA-Z0-9._-]/g, "_")
+        .slice(-100);
+      const storagePath = `uploads/${Date.now()}_${Math.random().toString(36).slice(2, 8)}_${safeName}`;
+
+      await ensureInvoicesBucket(supabase);
+
+      const { data: signedData, error: signedErr } = await supabase.storage
+        .from(STORAGE_BUCKET)
+        .createSignedUploadUrl(storagePath);
+
+      if (signedErr || !signedData?.signedUrl) {
+        throw new Error(`Failed to create signed upload URL: ${signedErr?.message || "Unknown error"}`);
+      }
+
+      const { data: pubData } = supabase.storage
+        .from(STORAGE_BUCKET)
+        .getPublicUrl(storagePath);
+
+      return res.status(200).json({
+        success: true,
+        signedUrl: signedData.signedUrl,
+        storagePath,
+        publicUrl: pubData?.publicUrl || ""
+      });
+    }
+
     const {
       fileContent,
+      storagePath,
+      publicUrl,
       fileName,
       fileType,
       senderEmail,
@@ -499,14 +622,12 @@ async function handler(req, res) {
       senderName,
       receivedFrom,
       notes
-    } = req.body || {};
+    } = body;
 
-    if (!fileContent || !fileName) {
-      return res.status(400).json({ success: false, message: "File content (base64) and fileName are required." });
+    if ((!fileContent && !storagePath) || !fileName) {
+      return res.status(400).json({ success: false, message: "File content or storagePath and fileName are required." });
     }
 
-    const pureBase64 = fileContent.includes(",") ? fileContent.split(",")[1] : fileContent;
-    
     let resolvedType = fileType;
     if (!resolvedType || resolvedType === "application/octet-stream") {
       const lower = (fileName || "").toLowerCase();
@@ -516,18 +637,53 @@ async function handler(req, res) {
       else resolvedType = "image/jpeg";
     }
 
-    // Parallel Execution with graceful fallback so bills are NEVER lost
-    const drivePromise = uploadToDriveViaAppsScript(fileName, resolvedType, pureBase64, receivedFrom)
-      .catch(err => {
-        console.warn("[Drive Upload Catch]", err.message);
-        return "N/A";
-      });
+    let pureBase64 = null;
+    let fileBuffer = null;
+
+    if (storagePath) {
+      console.log(`[submit-invoice] Downloading audit file from Supabase Storage: ${storagePath}`);
+      const { data: blobData, error: dlErr } = await supabase.storage
+        .from(STORAGE_BUCKET)
+        .download(storagePath);
+
+      if (dlErr || !blobData) {
+        throw new Error(`Failed to download uploaded file from storage: ${dlErr?.message || "Not found"}`);
+      }
+      const arrayBuf = await blobData.arrayBuffer();
+      fileBuffer = Buffer.from(arrayBuf);
+      console.log(`[submit-invoice] Downloaded ${(fileBuffer.length / 1024 / 1024).toFixed(2)}MB from storage.`);
+    } else {
+      pureBase64 = fileContent.includes(",") ? fileContent.split(",")[1] : fileContent;
+      fileBuffer = Buffer.from(pureBase64, "base64");
+    }
+
+    const auditFallbackUrl = publicUrl || (storagePath
+      ? supabase.storage.from(STORAGE_BUCKET).getPublicUrl(storagePath).data?.publicUrl
+      : "") || "N/A";
+
+    // Parallel Execution: Skip Apps Script Base64 upload for >8MB files (15s timeout risk) and use Supabase Storage audit URL
+    const drivePromise = (fileBuffer.length <= 8 * 1024 * 1024)
+      ? uploadToDriveViaAppsScript(
+          fileName,
+          resolvedType,
+          pureBase64 || fileBuffer.toString("base64"),
+          receivedFrom
+        )
+          .then(url => (url && url !== "N/A") ? url : auditFallbackUrl)
+          .catch(err => {
+            console.warn("[Drive Upload Catch]", err.message);
+            return auditFallbackUrl;
+          })
+      : Promise.resolve(auditFallbackUrl);
 
     let aiExtractionError = null;
-    const geminiPromise = callGeminiWithFailover([
-      { text: getGeminiPrompt({ receivedFrom, notes }) },
-      { inlineData: { mimeType: resolvedType, data: pureBase64 } }
-    ]).catch(err => {
+    const geminiPromise = callGeminiWithFailover({
+      promptText: getGeminiPrompt({ receivedFrom, notes }),
+      fileBuffer,
+      pureBase64,
+      mimeType: resolvedType,
+      fileName
+    }).catch(err => {
       aiExtractionError = err.message || "Extraction failed";
       console.warn("[Gemini Extraction Fallback]", aiExtractionError);
       return {
@@ -541,8 +697,6 @@ async function handler(req, res) {
     const [driveUrl, rawAi] = await Promise.all([drivePromise, geminiPromise]);
     const ai = normalizeAiObject(rawAi);
     console.log("[submit-invoice] Normalized AI Object Keys:", Object.keys(ai));
-
-    const supabase = getSupabase();
 
     const finalNotes = notes
       ? (aiExtractionError ? `${notes} [AI Notice: ${aiExtractionError}]` : notes)
