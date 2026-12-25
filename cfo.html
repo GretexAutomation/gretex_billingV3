@@ -1579,6 +1579,7 @@ const Dashboard = {
   pendingRejectInvoiceNo: "",
   pendingBypassRow: null,
   pendingBypassInvoiceNo: "",
+  pendingBypassNextStage: "",
 
   async loadCurrentSection() {
     await Dashboard.loadDashboardData();
@@ -5604,14 +5605,38 @@ const Dashboard = {
     document.getElementById("bypassCurrentStageBadge").textContent = `${currStage} Stage`;
 
     // Calculate downstream stage
-    let nextStage = "Downstream Stage";
-    if (currStage === "Biller") nextStage = "HOD";
-    else if (currStage === "HOD") nextStage = "Account";
-    else if (currStage === "Account") nextStage = "Finance";
-    else if (currStage === "Finance") nextStage = "CFO";
+    const nextStageMap = {
+      Biller: "HOD",
+      HOD: "Account",
+      Account: "Finance",
+      Finance: "CFO",
+      CFO: "SuperAdmin",
+      SuperAdmin: "Completed"
+    };
+    const nextStage = nextStageMap[currStage] || "";
+    Dashboard.pendingBypassNextStage = nextStage;
 
+    const nextRadio = document.querySelector('input[name="bypassDestination"][value="NEXT"]');
+    const finalRadio = document.querySelector('input[name="bypassDestination"][value="Completed"]');
     const nextTextEl = document.getElementById("bypassNextText");
-    if (nextTextEl) nextTextEl.textContent = `Forward to Next Stage (${nextStage})`;
+    const nextSubEl = document.getElementById("bypassNextSub");
+
+    if (nextStage) {
+      if (nextRadio) {
+        nextRadio.disabled = false;
+        nextRadio.checked = true;
+      }
+      if (nextTextEl) nextTextEl.textContent = `Forward to Next Stage (${nextStage})`;
+      if (nextSubEl) nextSubEl.textContent = `Bypass ${currStage} signoff and forward to ${nextStage}`;
+    } else {
+      if (nextRadio) {
+        nextRadio.disabled = true;
+        nextRadio.checked = false;
+      }
+      if (finalRadio) finalRadio.checked = true;
+      if (nextTextEl) nextTextEl.textContent = `Forward to Next Stage (Unavailable — unknown stage: ${currStage})`;
+      if (nextSubEl) nextSubEl.textContent = `Select Direct Final Clearance or repair current_stage in database`;
+    }
 
     document.getElementById("bypassNote").value = "";
     document.getElementById("bypassNoteError").style.display = "none";
@@ -5623,6 +5648,7 @@ const Dashboard = {
     document.getElementById("bypassModal").classList.remove("active");
     Dashboard.pendingBypassRow = null;
     Dashboard.pendingBypassInvoiceNo = "";
+    Dashboard.pendingBypassNextStage = "";
   },
 
   async confirmBypass() {
@@ -5635,21 +5661,33 @@ const Dashboard = {
     }
     errorDiv.style.display = "none";
 
-    const dest = document.querySelector('input[name="bypassDestination"]:checked')?.value || "NEXT";
+    const dest = document.querySelector('input[name="bypassDestination"]:checked')?.value || "";
+    const targetStage = dest === "NEXT" ? Dashboard.pendingBypassNextStage : dest;
+    if (!targetStage) {
+      Toast.error("Unable to determine the next pipeline stage for this invoice.");
+      return;
+    }
+
     const btn = document.getElementById("confirmBypassBtn");
     btn.disabled = true;
     btn.innerHTML = '<i class="fa fa-spinner fa-spin"></i> Bypassing...';
 
     Loader.show("Executing CFO Executive Bypass...");
-    const res = await API.cfo.bypassBill(Dashboard.pendingBypassRow, note, dest);
+    const res = await API.cfo.bypassBill(
+      Dashboard.pendingBypassRow,
+      note,
+      targetStage,
+      Dashboard.pendingBypassInvoiceNo
+    );
     Loader.hide();
 
     btn.disabled = false;
     btn.innerHTML = '<i class="fa fa-bolt"></i> Execute Bypass';
 
     if (res?.success) {
+      const resolvedNext = res.data?.nextStage || targetStage;
       Dashboard.closeBypassModal();
-      Toast.success(dest === "Completed" ? "⚡ Bypassed & marked as Completed (Final Clearance Granted)!" : "⚡ Successfully bypassed to next pipeline stage!");
+      Toast.success(resolvedNext === "Completed" ? "⚡ Bypassed & marked as Completed (Final Clearance Granted)!" : `⚡ Successfully bypassed to ${resolvedNext} stage!`);
       await Dashboard.loadDashboardData();
       if (document.getElementById("section-approve")?.classList.contains("active")) {
         await Dashboard.loadApprovalQueue(true);
