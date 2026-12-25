@@ -1178,22 +1178,39 @@ module.exports = async function handler(req, res) {
 
         const PIPELINE = ["Received", "Biller", "HOD", "Account", "Finance", "CFO", "SuperAdmin", "Completed"];
         const ACTION_STAGES = ["HOD", "Account", "Finance", "CFO", "SuperAdmin"];
+        const ALLOWED_NEXT_STAGES = ["HOD", "Account", "Finance", "CFO", "SuperAdmin", "Completed"];
+        const NEXT_STAGE_MAP = {
+          Biller: "HOD",
+          HOD: "Account",
+          Account: "Finance",
+          Finance: "CFO",
+          CFO: "SuperAdmin",
+          SuperAdmin: "Completed"
+        };
 
         // Determine Next Stage in Pipeline:
-        // HOD -> Account -> Finance -> CFO -> SuperAdmin -> Completed
-        let nextStage = "Completed";
+        // Biller -> HOD -> Account -> Finance -> CFO -> SuperAdmin -> Completed
+        let nextStage = "";
         let actionType = isBypass ? "Approved (Bypass)" : "Approved";
+        const requestedTargetStage = (params.targetStage || "").toString().trim();
 
-        if (isBypass && params.targetStage) {
-          nextStage = params.targetStage;
+        if (isBypass && requestedTargetStage && requestedTargetStage.toUpperCase() !== "NEXT") {
+          if (!ALLOWED_NEXT_STAGES.includes(requestedTargetStage)) {
+            return Response.error(
+              res,
+              `Invalid target stage '${requestedTargetStage}'. Allowed stages: ${ALLOWED_NEXT_STAGES.join(", ")}`,
+              400
+            );
+          }
+          nextStage = requestedTargetStage;
         } else {
-          switch (bill.current_stage) {
-            case "HOD": nextStage = "Account"; break;
-            case "Account": nextStage = "Finance"; break;
-            case "Finance": nextStage = "CFO"; break;
-            case "CFO": nextStage = "SuperAdmin"; break;
-            case "SuperAdmin": nextStage = "Completed"; break;
-            default: nextStage = "Completed";
+          nextStage = NEXT_STAGE_MAP[(bill.current_stage || "").trim()] || "";
+          if (!nextStage) {
+            return Response.error(
+              res,
+              `Cannot determine next stage from '${bill.current_stage || "Unknown"}'. Please select an explicit target stage.`,
+              400
+            );
           }
         }
 
@@ -1208,10 +1225,21 @@ module.exports = async function handler(req, res) {
           updatePayload.close_at = null;
         }
 
-        await supabase.from("master_invoices").update(updatePayload).eq("id", bill.id);
+        const { error: updateErr } = await supabase.from("master_invoices").update(updatePayload).eq("id", bill.id);
+        if (updateErr) {
+          return Response.error(res, `Failed to update invoice stage: ${updateErr.message}`, 500);
+        }
+
+        const resolvedTargetAssignee = targetAssignee || (
+          nextStage === "HOD" && bill.assigned_hod_email
+            ? bill.assigned_hod_email
+            : nextStage === "Completed"
+              ? "Completed"
+              : `${nextStage} Team`
+        );
 
         // Record in normalized invoice_approvals audit table
-        await supabase.from("invoice_approvals").insert({
+        const { error: approvalErr } = await supabase.from("invoice_approvals").insert({
           invoice_unique_id: bill.invoice_unique_id,
           cycle_no: 1,
           stage: user.role,
@@ -1220,16 +1248,19 @@ module.exports = async function handler(req, res) {
           approver_role: user.role,
           action_type: actionType,
           next_stage: nextStage,
-          target_assignee: targetAssignee || `${nextStage} Team`,
+          target_assignee: resolvedTargetAssignee,
           received_at: bill.updated_at || new Date().toISOString(),
           action_taken_at: new Date().toISOString(),
           remark: remark
         });
+        if (approvalErr) {
+          console.error("[approveBill] invoice_approvals insert error:", approvalErr.message);
+        }
 
         // If this action was a bypass that jumped over stages, mark intermediate skipped stages as Bypassed
-        const fromIdx = PIPELINE.indexOf(bill.current_stage || "Biller");
+        const fromIdx = PIPELINE.indexOf((bill.current_stage || "Biller").trim());
         const toIdx = PIPELINE.indexOf(nextStage);
-        if (toIdx > fromIdx) {
+        if (fromIdx !== -1 && toIdx > fromIdx) {
           const { data: existingApprovals } = await supabase
             .from("invoice_approvals")
             .select("stage")
@@ -1250,7 +1281,7 @@ module.exports = async function handler(req, res) {
                   approver_role: user.role,
                   action_type: "Bypassed",
                   next_stage: nextStage,
-                  target_assignee: `${nextStage} Team`,
+                  target_assignee: resolvedTargetAssignee,
                   received_at: new Date().toISOString(),
                   action_taken_at: new Date().toISOString(),
                   remark: `Bypassed by ${user.role} (${user.name}): ${remark}`
